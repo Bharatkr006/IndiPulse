@@ -1,0 +1,30 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: sqlite:////app/storage/ipo_intelligence.db
+      BACKUP_DIR: /app/storage/backups
+      DOCUMENT_STORAGE_DIR: /app/storage/prospectuses
+      ENABLE_SCHEDULER: "true"
+      AUTO_BOOTSTRAP_ON_EMPTY_DB: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ipo_storage:/app/storage
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  frontend:
+    build:
+      context: ./frontend
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:8000/api/v1
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  ipo_storage:
