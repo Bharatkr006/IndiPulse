@@ -77,7 +77,7 @@ app.include_router(historical.router, prefix=API_PREFIX)
 app.include_router(workspace.router, prefix=API_PREFIX)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     cfg = get_settings()
     return {
