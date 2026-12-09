@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import gc
+import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-import numpy as np
-import pymupdf
 
 from app.core.logging import logger
+
+EXTRACT_MARKER = "__INDIPULSE_EXTRACT_JSON__"
 
 _OCR_ENGINE = None
 
@@ -72,9 +75,32 @@ class ProspectusExtractor:
         ],
     }
 
+    def extract_pdf_isolated(self, pdf_path: Path, max_pages_scan: int = 65) -> Dict[str, Any]:
+        """Runs PyMuPDF extraction in a short-lived subprocess so 100% of MuPDF C-heap (~84-160MB) is freed on exit."""
+        if not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
+            return {"error": "Invalid PDF path", "pages": [], "page_count": 0}
+        backend_dir = str(Path(__file__).resolve().parents[3])
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "app.services.prospectus.pdf_extractor", str(pdf_path), str(max_pages_scan)],
+                cwd=backend_dir,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if proc.returncode == 0 and proc.stdout and EXTRACT_MARKER in proc.stdout:
+                payload_str = proc.stdout.split(EXTRACT_MARKER, 1)[1].strip()
+                return json.loads(payload_str)
+            logger.warning(f"Isolated PDF extractor failed (rc={proc.returncode}): {proc.stderr[:250]}")
+        except Exception as exc:
+            logger.warning(f"Isolated PDF extractor subprocess error, falling back in-process: {exc}")
+        return self.extract_pdf(pdf_path, max_pages_scan=max_pages_scan)
+
     def extract_pdf(self, pdf_path: Path, max_pages_scan: int = 65) -> Dict[str, Any]:
         if not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
             return {"error": "Invalid PDF path", "pages": [], "page_count": 0}
+
+        import pymupdf
 
         doc = pymupdf.open(str(pdf_path))
         page_count = len(doc)
@@ -96,6 +122,8 @@ class ProspectusExtractor:
                         ocr_pages_used += 1
                 if text:
                     extracted_pages.append({"page": idx + 1, "method": method, "text": text})
+                if (idx + 1) % 30 == 0:
+                    pymupdf.TOOLS.store_shrink(100)
         else:
             # Memory-safe single-pass scoring (~1-2s for 500p without caching all page strings in RAM)
             def _score_page(idx: int, txt: str) -> Dict[str, int]:
@@ -127,6 +155,8 @@ class ProspectusExtractor:
                 txt = (doc[i].get_text("text") or "").strip()
                 if txt:
                     scored.append((i, _score_page(i, txt)))
+                if (i + 1) % 40 == 0:
+                    pymupdf.TOOLS.store_shrink(100)
 
             chosen_indices = set(range(min(5, page_count)))
             for sec in self.SECTION_KEYWORDS:
@@ -145,7 +175,7 @@ class ProspectusExtractor:
                 if txt:
                     extracted_pages.append({"page": idx + 1, "method": "PYMUPDF", "text": txt})
 
-        # Extract tables on top financial / basis pages with PyMuPDF's lightweight C-level find_tables()
+        # Extract tables on top 3 financial / basis pages with PyMuPDF's C-level find_tables()
         tables_summary: List[Dict[str, Any]] = []
         fin_scored = sorted(
             [
@@ -159,7 +189,7 @@ class ProspectusExtractor:
             ],
             key=lambda x: -x[1],
         )
-        fin_pages = [p["page"] for p, sc in fin_scored if sc > 0][:8]
+        fin_pages = [p["page"] for p, sc in fin_scored if sc > 0][:3]
         if fin_pages:
             try:
                 for pno in fin_pages:
@@ -175,10 +205,12 @@ class ProspectusExtractor:
                             ]
                             if len(clean_rows) >= 2:
                                 tables_summary.append({"page": pno, "rows": clean_rows[:35]})
+                        pymupdf.TOOLS.store_shrink(100)
             except Exception as exc:
                 logger.debug(f"PyMuPDF table extraction warning on {pdf_path.name}: {exc}")
 
         doc.close()
+        pymupdf.TOOLS.store_shrink(100)
         gc.collect()
 
         # Bucket text by section ranked by keyword relevance; ensure financial_statements balances P&L, BS, CF, and Basis/Peers
@@ -236,11 +268,13 @@ class ProspectusExtractor:
         }
 
     @staticmethod
-    def _ocr_page(page: pymupdf.Page) -> str:
+    def _ocr_page(page: Any) -> str:
         ocr = _get_ocr_engine()
         if ocr is None:
             return ""
         try:
+            import numpy as np
+
             pix = page.get_pixmap(dpi=130)
             img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
             res = ocr(img)
@@ -308,3 +342,10 @@ class ProspectusExtractor:
                 facts["use_of_proceeds"][key] = val
 
         return facts
+
+
+if __name__ == "__main__":
+    target_pdf = Path(sys.argv[1])
+    max_pg = int(sys.argv[2]) if len(sys.argv) > 2 else 65
+    output = ProspectusExtractor().extract_pdf(target_pdf, max_pages_scan=max_pg)
+    print(EXTRACT_MARKER + json.dumps(output, default=str))

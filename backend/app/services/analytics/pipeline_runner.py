@@ -131,7 +131,7 @@ class AnalysisPipelineRunner:
             )
             if should_extract:
                 try:
-                    res = self.extractor.extract_pdf(Path(doc.local_path), max_pages_scan=65)
+                    res = self.extractor.extract_pdf_isolated(Path(doc.local_path), max_pages_scan=65)
                     doc.page_count = res.get("page_count")
                     doc.extraction_method = res.get("extraction_method")
                     doc.extraction_status = "OCR_EXTRACTED" if res.get("ocr_pages_used", 0) > 0 else "EXTRACTED"

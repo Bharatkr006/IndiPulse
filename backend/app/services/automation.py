@@ -17,6 +17,7 @@ from app.services.ml.predictor import ListingPredictor
 
 _sync_lock = threading.Lock()
 _enrich_lock = threading.Lock()
+_db_exec_lock = threading.RLock()
 _sync_state: Dict[str, Any] = {
     "running": False,
     "phase": "IDLE",
@@ -121,76 +122,79 @@ def run_full_sync_cycle(download_docs: bool = True, analyze_limit: int = 40) -> 
 
     db = SessionLocal()
     try:
-        disc = DiscoveryService(db).discover_all(past_limit=25)
-        _update_sync_state(
-            phase="Updating scores & valuations for active IPOs...",
-            progress_pct=45,
-        )
-
-        runner = AnalysisPipelineRunner(db)
-        recent_cut = date.today() - timedelta(days=14)
-        open_or_closed_ipos = (
-            db.query(IPO)
-            .filter(
-                (IPO.status == "OPEN")
-                | ((IPO.status == "CLOSED") & ((IPO.close_date >= recent_cut) | (IPO.close_date.is_(None))))
-            )
-            .all()
-        )
-        upcoming_ipos = (
-            db.query(IPO)
-            .filter(IPO.status == "UPCOMING")
-            .order_by(IPO.open_date.asc().nullslast())
-            .limit(max(10, analyze_limit - len(open_or_closed_ipos)))
-            .all()
-        )
-        targets = open_or_closed_ipos + upcoming_ipos
-
-        # Fast stage: score & update reports without blocking on PDFs/Gemini
-        analyzed = []
-        for idx, ipo in enumerate(targets):
+        with _db_exec_lock:
+            disc = DiscoveryService(db).discover_all(past_limit=25)
             _update_sync_state(
-                current_item=ipo.company_name,
-                progress_pct=55 + int(((idx + 1) / max(1, len(targets))) * 40),
+                phase="Updating scores & valuations for active IPOs...",
+                progress_pct=45,
             )
-            try:
-                analyzed.append(runner.run_for_ipo(ipo, download_docs=False, ai_synthesis=False))
-            except Exception as exc:
-                logger.warning(f"Fast analysis error for {ipo.company_name}: {exc}")
 
-        db.add(
-            DataSourceLog(
-                source_name="IndiPulse Pipeline",
-                task_name="full_sync_cycle",
-                status="SUCCESS" if not disc.get("errors") else "PARTIAL",
-                records_fetched=disc.get("nse_upserted", 0) + disc.get("bse_upserted", 0) + disc.get("sebi_docs", 0),
-                records_upserted=len(analyzed),
-                duration_ms=int((datetime.now(timezone.utc) - started).total_seconds() * 1000),
-                error_message="; ".join(disc.get("errors") or []) or None,
-                details_json={"discovery": disc, "analyzed_count": len(analyzed)},
-                started_at=started,
-                completed_at=datetime.now(timezone.utc),
+            runner = AnalysisPipelineRunner(db)
+            recent_cut = date.today() - timedelta(days=14)
+            open_or_closed_ipos = (
+                db.query(IPO)
+                .filter(
+                    (IPO.status == "OPEN")
+                    | ((IPO.status == "CLOSED") & ((IPO.close_date >= recent_cut) | (IPO.close_date.is_(None))))
+                )
+                .all()
             )
-        )
-        db.commit()
+            upcoming_ipos = (
+                db.query(IPO)
+                .filter(IPO.status == "UPCOMING")
+                .order_by(IPO.open_date.asc().nullslast())
+                .limit(max(10, analyze_limit - len(open_or_closed_ipos)))
+                .all()
+            )
+            targets = open_or_closed_ipos + upcoming_ipos
 
-        result = {"status": "SUCCESS", "discovery": disc, "analyzed_count": len(analyzed)}
-        _update_sync_state(
-            running=False,
-            phase="COMPLETE",
-            progress_pct=100,
-            current_item=None,
-            completed_at=datetime.now(timezone.utc).isoformat(),
-            last_result=result,
-        )
+            # Fast stage: score & update reports without blocking on PDFs/Gemini
+            analyzed = []
+            for idx, ipo in enumerate(targets):
+                _update_sync_state(
+                    current_item=ipo.company_name,
+                    progress_pct=55 + int(((idx + 1) / max(1, len(targets))) * 40),
+                )
+                try:
+                    analyzed.append(runner.run_for_ipo(ipo, download_docs=False, ai_synthesis=False))
+                except Exception as exc:
+                    db.rollback()
+                    logger.warning(f"Fast analysis error for {ipo.company_name}: {exc}")
 
-        # Stage 2: Enrich OPEN & UPCOMING IPOs that still need RHP/DRHP extraction or Gemini reports
-        if download_docs:
-            need_enrich = _collect_enrichment_targets(db, limit=12)
-            _start_enrichment_thread(need_enrich)
+            db.add(
+                DataSourceLog(
+                    source_name="IndiPulse Pipeline",
+                    task_name="full_sync_cycle",
+                    status="SUCCESS" if not disc.get("errors") else "PARTIAL",
+                    records_fetched=disc.get("nse_upserted", 0) + disc.get("bse_upserted", 0) + disc.get("sebi_docs", 0),
+                    records_upserted=len(analyzed),
+                    duration_ms=int((datetime.now(timezone.utc) - started).total_seconds() * 1000),
+                    error_message="; ".join(disc.get("errors") or []) or None,
+                    details_json={"discovery": disc, "analyzed_count": len(analyzed)},
+                    started_at=started,
+                    completed_at=datetime.now(timezone.utc),
+                )
+            )
+            db.commit()
 
-        return result
+            result = {"status": "SUCCESS", "discovery": disc, "analyzed_count": len(analyzed)}
+            _update_sync_state(
+                running=False,
+                phase="COMPLETE",
+                progress_pct=100,
+                current_item=None,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                last_result=result,
+            )
+
+            # Stage 2: Enrich OPEN & UPCOMING IPOs that still need RHP/DRHP extraction or Gemini reports
+            if download_docs:
+                need_enrich = _collect_enrichment_targets(db, limit=12)
+                _start_enrichment_thread(need_enrich)
+
+            return result
     except Exception as exc:
+        db.rollback()
         logger.exception(f"Full sync cycle failed: {exc}")
         err_res = {"status": "FAILED", "error": str(exc)}
         _update_sync_state(
@@ -221,18 +225,20 @@ def _enrich_docs_and_ai_background(ipo_ids: List[int]) -> None:
     try:
         runner = AnalysisPipelineRunner(db)
         for idx, ipo_id in enumerate(ipo_ids):
-            ipo = db.query(IPO).filter(IPO.id == ipo_id).first()
-            if ipo:
-                _update_sync_state(enrich_current_item=ipo.company_name, enrich_done=idx)
-                try:
-                    res = runner.run_for_ipo(ipo, download_docs=True, ai_synthesis=True)
-                    gstat = str((res or {}).get("gemini_status") or "")
-                    if "API_ERROR" in gstat or "UNAUTHENTICATED" in gstat:
-                        _update_sync_state(gemini_last_error=gstat[:240])
-                except Exception as exc:
-                    logger.warning(f"Background AI enrichment failed for {ipo.company_name}: {exc}")
-                finally:
-                    gc.collect()
+            with _db_exec_lock:
+                ipo = db.query(IPO).filter(IPO.id == ipo_id).first()
+                if ipo:
+                    _update_sync_state(enrich_current_item=ipo.company_name, enrich_done=idx)
+                    try:
+                        res = runner.run_for_ipo(ipo, download_docs=True, ai_synthesis=True)
+                        gstat = str((res or {}).get("gemini_status") or "")
+                        if "API_ERROR" in gstat or "UNAUTHENTICATED" in gstat:
+                            _update_sync_state(gemini_last_error=gstat[:240])
+                    except Exception as exc:
+                        db.rollback()
+                        logger.warning(f"Background AI enrichment failed for {ipo.company_name}: {exc}")
+                    finally:
+                        gc.collect()
         _update_sync_state(enrich_done=len(ipo_ids))
     finally:
         db.close()
@@ -244,20 +250,23 @@ def run_historical_and_model_cycle(limit: int = 220) -> Dict[str, Any]:
     """Updates listing outcomes from NSE + Yahoo Finance, retrains chronological ML model, and runs backtest."""
     db = SessionLocal()
     try:
-        hist = HistoricalBuilder(db).sync_historical_ipos(limit=limit)
-        model_res = ListingPredictor(db).train_and_validate()
-        bt = BacktestingEngine(db).run_backtest()
-        return {
-            "status": "SUCCESS",
-            "historical": hist,
-            "model": model_res,
-            "backtest": {"id": bt.id, "tested": bt.total_ipos_tested, "win_rate_pct": bt.win_rate_pct},
-        }
+        with _db_exec_lock:
+            hist = HistoricalBuilder(db).sync_historical_ipos(limit=limit)
+            model_res = ListingPredictor(db).train_and_validate()
+            bt = BacktestingEngine(db).run_backtest()
+            return {
+                "status": "SUCCESS",
+                "historical": hist,
+                "model": model_res,
+                "backtest": {"id": bt.id, "tested": bt.total_ipos_tested, "win_rate_pct": bt.win_rate_pct},
+            }
     except Exception as exc:
+        db.rollback()
         logger.exception(f"Historical/ML cycle failed: {exc}")
         return {"status": "FAILED", "error": str(exc)}
     finally:
         db.close()
+        gc.collect()
 
 
 def run_database_backup_job() -> Dict[str, Any]:
@@ -278,7 +287,7 @@ def bootstrap_if_empty_async() -> None:
     def _worker():
         logger.info("Empty database detected — running zero-config self-bootstrap pipeline...")
         run_full_sync_cycle(download_docs=False, analyze_limit=40)
-        run_historical_and_model_cycle(limit=65)
+        run_historical_and_model_cycle(limit=35)
         run_database_backup_job()
         db2 = SessionLocal()
         try:
