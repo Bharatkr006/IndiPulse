@@ -84,6 +84,6 @@ def health_check():
         "status": "ok",
         "app": cfg.APP_NAME,
         "database": "sqlite" if cfg.is_sqlite else "postgresql",
-        "gemini_configured": bool(cfg.GEMINI_API_KEY and cfg.GEMINI_API_KEY.strip()),
+        "gemini_configured": bool(cfg.resolved_gemini_api_key),
         "scheduler": get_scheduler_status(),
     }

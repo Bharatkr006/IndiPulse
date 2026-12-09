@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import gc
 import threading
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from app.core.database import SessionLocal
 from app.core.logging import logger
-from app.models import DataSourceLog, IPO
+from app.models import AIResearchReport, DataSourceLog, FinancialStatement, IPO, OfferDocument
 from app.services.analytics.pipeline_runner import AnalysisPipelineRunner
 from app.services.db_backup import create_database_backup
 from app.services.discovery.discovery_service import DiscoveryService
@@ -24,6 +25,11 @@ _sync_state: Dict[str, Any] = {
     "started_at": None,
     "completed_at": None,
     "last_result": None,
+    "enriching": False,
+    "enrich_current_item": None,
+    "enrich_done": 0,
+    "enrich_total": 0,
+    "gemini_last_error": None,
 }
 
 
@@ -35,7 +41,7 @@ def _update_sync_state(**kwargs: Any) -> None:
     _sync_state.update(kwargs)
 
 
-def trigger_sync_async(download_docs: bool = True, analyze_limit: int = 12) -> Dict[str, Any]:
+def trigger_sync_async(download_docs: bool = True, analyze_limit: int = 40) -> Dict[str, Any]:
     """Starts the fast-first sync cycle in a background thread and returns immediately."""
     if _sync_state["running"]:
         return {"status": "ALREADY_RUNNING", "sync_state": get_sync_status()}
@@ -50,11 +56,55 @@ def trigger_sync_async(download_docs: bool = True, analyze_limit: int = 12) -> D
     return {"status": "STARTED", "sync_state": get_sync_status()}
 
 
-def run_full_sync_cycle(download_docs: bool = True, analyze_limit: int = 12) -> Dict[str, Any]:
+def _collect_enrichment_targets(db, limit: int = 12) -> List[int]:
+    need_enrich: List[int] = []
+    candidates = (
+        db.query(IPO)
+        .filter(IPO.status.in_(["OPEN", "UPCOMING"]))
+        .order_by(IPO.status.asc(), IPO.open_date.asc().nullslast(), IPO.id.asc())
+        .all()
+    )
+    for c in candidates:
+        has_fin = db.query(FinancialStatement).filter(FinancialStatement.ipo_id == c.id).count() > 0
+        has_gem = (
+            db.query(AIResearchReport)
+            .filter(AIResearchReport.ipo_id == c.id, AIResearchReport.gemini_status == "GENERATED_GEMINI")
+            .count()
+            > 0
+        )
+        has_doc = (
+            db.query(OfferDocument)
+            .filter(
+                OfferDocument.ipo_id == c.id,
+                OfferDocument.doc_type.in_(["RHP", "DRHP", "FINAL_PROSPECTUS", "RATIOS_BASIS"]),
+                OfferDocument.extraction_status.notin_(["FAILED", "SKIPPED_DUPLICATE"]),
+            )
+            .count()
+            > 0
+        )
+        if has_doc and (not has_fin or not has_gem):
+            need_enrich.append(c.id)
+        if len(need_enrich) >= limit:
+            break
+    return need_enrich
+
+
+def _start_enrichment_thread(ipo_ids: List[int]) -> None:
+    if not ipo_ids:
+        return
+    threading.Thread(
+        target=_enrich_docs_and_ai_background,
+        args=(ipo_ids,),
+        name="indipulse-ai-enrich",
+        daemon=True,
+    ).start()
+
+
+def run_full_sync_cycle(download_docs: bool = True, analyze_limit: int = 40) -> Dict[str, Any]:
     """
     Two-stage self-operating cycle:
-    Stage 1 (Fast, ~5-10s): Discover NSE/BSE/SEBI/Market indices & score active IPOs without blocking on PDFs.
-    Stage 2 (Background): Download & extract any pending DRHP/RHP PDFs and run Gemini synthesis for new docs.
+    Stage 1 (Fast, ~5-15s): Discover NSE/BSE/SEBI/Market indices & score active IPOs without blocking on PDFs.
+    Stage 2 (Background): Stream & extract pending DRHP/RHP PDFs and run Gemini synthesis sequentially with GC.
     """
     if not _sync_lock.acquire(blocking=False):
         return {"status": "ALREADY_RUNNING", "message": "A synchronization cycle is already in progress."}
@@ -91,12 +141,12 @@ def run_full_sync_cycle(download_docs: bool = True, analyze_limit: int = 12) -> 
             db.query(IPO)
             .filter(IPO.status == "UPCOMING")
             .order_by(IPO.open_date.asc().nullslast())
-            .limit(max(0, analyze_limit - len(open_or_closed_ipos)))
+            .limit(max(10, analyze_limit - len(open_or_closed_ipos)))
             .all()
         )
         targets = open_or_closed_ipos + upcoming_ipos
 
-        # Fast stage: score & update reports in milliseconds without blocking on PDFs/Gemini
+        # Fast stage: score & update reports without blocking on PDFs/Gemini
         analyzed = []
         for idx, ipo in enumerate(targets):
             _update_sync_state(
@@ -136,44 +186,8 @@ def run_full_sync_cycle(download_docs: bool = True, analyze_limit: int = 12) -> 
 
         # Stage 2: Enrich OPEN & UPCOMING IPOs that still need RHP/DRHP extraction or Gemini reports
         if download_docs:
-            from app.models import AIResearchReport, FinancialStatement, OfferDocument
-            need_enrich: list[int] = []
-            candidates = (
-                db.query(IPO)
-                .filter(IPO.status.in_(["OPEN", "UPCOMING"]))
-                .order_by(IPO.status.asc(), IPO.open_date.asc().nullslast(), IPO.id.asc())
-                .all()
-            )
-            for c in candidates:
-                has_fin = db.query(FinancialStatement).filter(FinancialStatement.ipo_id == c.id).count() > 0
-                has_gem = (
-                    db.query(AIResearchReport)
-                    .filter(AIResearchReport.ipo_id == c.id, AIResearchReport.gemini_status == "GENERATED_GEMINI")
-                    .count()
-                    > 0
-                )
-                has_doc = (
-                    db.query(OfferDocument)
-                    .filter(
-                        OfferDocument.ipo_id == c.id,
-                        OfferDocument.doc_type.in_(["RHP", "DRHP", "FINAL_PROSPECTUS"]),
-                        OfferDocument.extraction_status != "FAILED",
-                    )
-                    .count()
-                    > 0
-                )
-                if has_doc and (not has_fin or not has_gem):
-                    need_enrich.append(c.id)
-                if len(need_enrich) >= 10:
-                    break
-
-            if need_enrich:
-                threading.Thread(
-                    target=_enrich_docs_and_ai_background,
-                    args=(need_enrich,),
-                    name="indipulse-ai-enrich",
-                    daemon=True,
-                ).start()
+            need_enrich = _collect_enrichment_targets(db, limit=12)
+            _start_enrichment_thread(need_enrich)
 
         return result
     except Exception as exc:
@@ -193,21 +207,36 @@ def run_full_sync_cycle(download_docs: bool = True, analyze_limit: int = 12) -> 
         _sync_lock.release()
 
 
-def _enrich_docs_and_ai_background(ipo_ids: list[int]) -> None:
+def _enrich_docs_and_ai_background(ipo_ids: List[int]) -> None:
     if not _enrich_lock.acquire(blocking=False):
         return
+    _update_sync_state(
+        enriching=True,
+        enrich_done=0,
+        enrich_total=len(ipo_ids),
+        enrich_current_item=None,
+        gemini_last_error=None,
+    )
     db = SessionLocal()
     try:
         runner = AnalysisPipelineRunner(db)
-        for ipo_id in ipo_ids:
+        for idx, ipo_id in enumerate(ipo_ids):
             ipo = db.query(IPO).filter(IPO.id == ipo_id).first()
             if ipo:
+                _update_sync_state(enrich_current_item=ipo.company_name, enrich_done=idx)
                 try:
-                    runner.run_for_ipo(ipo, download_docs=True, ai_synthesis=True)
+                    res = runner.run_for_ipo(ipo, download_docs=True, ai_synthesis=True)
+                    gstat = str((res or {}).get("gemini_status") or "")
+                    if "API_ERROR" in gstat or "UNAUTHENTICATED" in gstat:
+                        _update_sync_state(gemini_last_error=gstat[:240])
                 except Exception as exc:
                     logger.warning(f"Background AI enrichment failed for {ipo.company_name}: {exc}")
+                finally:
+                    gc.collect()
+        _update_sync_state(enrich_done=len(ipo_ids))
     finally:
         db.close()
+        _update_sync_state(enriching=False, enrich_current_item=None)
         _enrich_lock.release()
 
 
@@ -236,7 +265,7 @@ def run_database_backup_job() -> Dict[str, Any]:
 
 
 def bootstrap_if_empty_async() -> None:
-    """If the SQLite/SQL database has zero IPOs on startup, auto-runs full discovery & historical bootstrap."""
+    """If the SQLite/SQL database has zero IPOs on startup, auto-runs discovery, historical ML, and background prospectus+AI enrichment."""
     db = SessionLocal()
     try:
         count = db.query(IPO).count()
@@ -248,10 +277,16 @@ def bootstrap_if_empty_async() -> None:
 
     def _worker():
         logger.info("Empty database detected — running zero-config self-bootstrap pipeline...")
-        run_full_sync_cycle(download_docs=False, analyze_limit=15)
+        run_full_sync_cycle(download_docs=False, analyze_limit=40)
         run_historical_and_model_cycle(limit=65)
         run_database_backup_job()
-        logger.info("Zero-config self-bootstrap completed.")
+        db2 = SessionLocal()
+        try:
+            need_enrich = _collect_enrichment_targets(db2, limit=12)
+        finally:
+            db2.close()
+        _start_enrichment_thread(need_enrich)
+        logger.info("Zero-config self-bootstrap completed; background prospectus & Gemini enrichment active.")
 
     t = threading.Thread(target=_worker, name="indipulse-bootstrap", daemon=True)
     t.start()

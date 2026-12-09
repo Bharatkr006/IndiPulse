@@ -7,6 +7,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BASE_DIR = Path(__file__).resolve().parents[3]
 
 
+def sanitize_api_key(raw: str) -> str:
+    """Normalizes pasted API keys (strips whitespace, quotes, or accidental KEY= prefix)."""
+    val = (raw or "").strip().strip('"').strip("'").strip()
+    if val.upper().startswith("GEMINI_API_KEY="):
+        val = val.split("=", 1)[1].strip().strip('"').strip("'")
+    return val
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),
@@ -39,6 +47,10 @@ class Settings(BaseSettings):
 
     DOCUMENT_STORAGE_DIR: str = "backend/storage/prospectuses"
     CORS_ORIGINS: str = "http://127.0.0.1:3000,http://localhost:3000"
+
+    @property
+    def resolved_gemini_api_key(self) -> str:
+        return sanitize_api_key(self.GEMINI_API_KEY)
 
     @property
     def resolved_database_url(self) -> str:

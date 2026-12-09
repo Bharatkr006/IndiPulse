@@ -394,7 +394,7 @@ class GeminiAnalyzer:
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.settings.GEMINI_API_KEY and self.settings.GEMINI_API_KEY.strip())
+        return bool(self.settings.resolved_gemini_api_key)
 
     def extract_prospectus_intelligence(
         self,
@@ -413,7 +413,7 @@ class GeminiAnalyzer:
         try:
             from google import genai
 
-            client = genai.Client(api_key=self.settings.GEMINI_API_KEY)
+            client = genai.Client(api_key=self.settings.resolved_gemini_api_key)
             prompt = f"""Analyze the following extracted offer document ({doc_label}) excerpts for {company_name}.
 Return a valid JSON object matching this exact schema (use null for unavailable numeric/string values, empty arrays if none):
 {{
@@ -518,13 +518,11 @@ EXCERPTS:
         import time
         from google.genai import types
 
-        models_to_try = [self.settings.GEMINI_MODEL, "gemini-3.5-flash-lite", self.settings.GEMINI_MODEL]
-        seen = []
+        models_to_try = [self.settings.GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"]
         ordered = []
         for m in models_to_try:
-            if m and (m not in seen or m == self.settings.GEMINI_MODEL):
+            if m and m not in ordered:
                 ordered.append(m)
-                seen.append(m)
 
         last_exc = None
         for idx, mdl in enumerate(ordered):
@@ -579,7 +577,7 @@ EXCERPTS:
             try:
                 from google import genai
 
-                client = genai.Client(api_key=self.settings.GEMINI_API_KEY)
+                client = genai.Client(api_key=self.settings.resolved_gemini_api_key)
                 prompt = f"""INPUT (single source of truth)
 <DATA version="{data_version_id}" as_of="{timestamp_ist}">
 {structured_json}
@@ -898,7 +896,7 @@ If any check fails, fix the text and re-run the checks."""
             try:
                 from google import genai
 
-                client = genai.Client(api_key=self.settings.GEMINI_API_KEY)
+                client = genai.Client(api_key=self.settings.resolved_gemini_api_key)
                 prompt = f"""INPUT (single source of truth for this IPO)
 <DATA version="{data_version_id}" as_of="{timestamp_ist}">
 {structured_json}

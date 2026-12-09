@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import gc
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
-import pdfplumber
 import pymupdf
 
 from app.core.logging import logger
@@ -72,7 +72,7 @@ class ProspectusExtractor:
         ],
     }
 
-    def extract_pdf(self, pdf_path: Path, max_pages_scan: int = 85) -> Dict[str, Any]:
+    def extract_pdf(self, pdf_path: Path, max_pages_scan: int = 65) -> Dict[str, Any]:
         if not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
             return {"error": "Invalid PDF path", "pages": [], "page_count": 0}
 
@@ -88,7 +88,7 @@ class ProspectusExtractor:
                 page = doc[idx]
                 text = (page.get_text("text") or "").strip()
                 method = "PYMUPDF"
-                if len(text) < 60 and ocr_pages_used < 3:
+                if len(text) < 60 and ocr_pages_used < 2:
                     ocr_text = self._ocr_page(page)
                     if ocr_text and len(ocr_text.strip()) > len(text):
                         text = ocr_text.strip()
@@ -97,12 +97,9 @@ class ProspectusExtractor:
                 if text:
                     extracted_pages.append({"page": idx + 1, "method": method, "text": text})
         else:
-            # Fast-scan full document text (~2s for 600p) so broken PDF TOC bookmarks never hide financial tables
-            page_texts: List[str] = [(doc[i].get_text("text") or "").strip() for i in range(page_count)]
-
+            # Memory-safe single-pass scoring (~1-2s for 500p without caching all page strings in RAM)
             def _score_page(idx: int, txt: str) -> Dict[str, int]:
                 tl = txt.lower()
-                # Skip glossary/definitions pages for financial/business scoring
                 is_glossary = ("definitions and abbreviations" in tl or "conventional terms" in tl) and idx < 30
                 scores = {sec: 0 for sec in self.SECTION_KEYWORDS}
                 if idx < 5:
@@ -113,7 +110,6 @@ class ProspectusExtractor:
                     for kw in kws:
                         if kw in tl:
                             scores[sec] += 3 if sec == "financial_statements" else 2
-                # Extra boost for actual financial tables & peer/EPS tables
                 if "revenue from operations" in tl and ("profit before tax" in tl or "total income" in tl):
                     scores["financial_statements"] += 8
                 if "assets" in tl and "liabilities" in tl and "total equity" in tl:
@@ -126,13 +122,18 @@ class ProspectusExtractor:
                     scores["financial_statements"] += 8
                 return scores
 
-            scored = [(i, _score_page(i, page_texts[i])) for i in range(page_count)]
+            scored: List[Tuple[int, Dict[str, int]]] = []
+            for i in range(page_count):
+                txt = (doc[i].get_text("text") or "").strip()
+                if txt:
+                    scored.append((i, _score_page(i, txt)))
+
             chosen_indices = set(range(min(5, page_count)))
             for sec in self.SECTION_KEYWORDS:
                 top_for_sec = sorted(
                     [(i, sc[sec]) for i, sc in scored if sc[sec] > 0],
                     key=lambda x: (-x[1], x[0]),
-                )[:14]
+                )[:12]
                 for i, _ in top_for_sec:
                     chosen_indices.add(i)
                     # Include immediate next page for multi-page P&L/Balance Sheet/Basis tables
@@ -140,13 +141,11 @@ class ProspectusExtractor:
                         chosen_indices.add(i + 1)
 
             for idx in sorted(chosen_indices)[:max_pages_scan]:
-                txt = page_texts[idx]
+                txt = (doc[idx].get_text("text") or "").strip()
                 if txt:
                     extracted_pages.append({"page": idx + 1, "method": "PYMUPDF", "text": txt})
 
-        doc.close()
-
-        # Extract tables on top financial / basis pages with pdfplumber
+        # Extract tables on top financial / basis pages with PyMuPDF's lightweight C-level find_tables()
         tables_summary: List[Dict[str, Any]] = []
         fin_scored = sorted(
             [
@@ -160,19 +159,27 @@ class ProspectusExtractor:
             ],
             key=lambda x: -x[1],
         )
-        fin_pages = [p["page"] for p, sc in fin_scored if sc > 0][:10]
+        fin_pages = [p["page"] for p, sc in fin_scored if sc > 0][:8]
         if fin_pages:
             try:
-                with pdfplumber.open(str(pdf_path)) as pdf:
-                    for pno in fin_pages:
-                        if 1 <= pno <= len(pdf.pages):
-                            tbls = pdf.pages[pno - 1].extract_tables() or []
-                            for t in tbls[:3]:
-                                clean_rows = [[(c or "").replace("\n", " ").strip() for c in row] for row in t if row]
-                                if len(clean_rows) >= 2:
-                                    tables_summary.append({"page": pno, "rows": clean_rows[:35]})
+                for pno in fin_pages:
+                    if 1 <= pno <= page_count:
+                        page_obj = doc[pno - 1]
+                        finder = page_obj.find_tables()
+                        for tbl in (finder.tables if finder else [])[:3]:
+                            raw_rows = tbl.extract() or []
+                            clean_rows = [
+                                [(str(c) if c is not None else "").replace("\n", " ").strip() for c in row]
+                                for row in raw_rows
+                                if row
+                            ]
+                            if len(clean_rows) >= 2:
+                                tables_summary.append({"page": pno, "rows": clean_rows[:35]})
             except Exception as exc:
-                logger.debug(f"pdfplumber extraction warning on {pdf_path.name}: {exc}")
+                logger.debug(f"PyMuPDF table extraction warning on {pdf_path.name}: {exc}")
+
+        doc.close()
+        gc.collect()
 
         # Bucket text by section ranked by keyword relevance; ensure financial_statements balances P&L, BS, CF, and Basis/Peers
         sections: Dict[str, str] = {}

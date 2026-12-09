@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import gc
 import hashlib
 import json
 from pathlib import Path
@@ -78,12 +79,34 @@ class AnalysisPipelineRunner:
         primary_doc_label = "Exchange Disclosure"
         newly_extracted = False
 
-        # 1. Download & Extract Offer Documents (prioritize RHP/DRHP before scanned RATIOS price-band ads)
+        # 1. Download & Extract Offer Documents (extract ONE primary prospectus cleanly; avoid duplicate RHP parsing)
         priority = {"RHP": 0, "FINAL_PROSPECTUS": 1, "DRHP": 2, "RATIOS_BASIS": 3, "ANCHOR": 4, "ADDENDUM": 5}
         docs_sorted = sorted(docs, key=lambda d: priority.get(d.doc_type, 9))
+        primary_types = {"RHP", "FINAL_PROSPECTUS", "DRHP"}
+        primary_extracted = any(
+            d.doc_type in primary_types and d.extraction_status in {"EXTRACTED", "OCR_EXTRACTED"}
+            for d in docs_sorted
+        )
 
-        for doc in docs_sorted[:2]:
-            if download_docs and doc.extraction_status == "PENDING" and doc.source_url:
+        for doc in docs_sorted:
+            is_primary = doc.doc_type in primary_types
+            has_fin_now = self.db.query(FinancialStatement).filter(FinancialStatement.ipo_id == ipo.id).count() > 0
+
+            # Skip redundant duplicate RHP/DRHP copies once a primary prospectus is extracted
+            if is_primary and primary_extracted and doc.extraction_status == "PENDING":
+                doc.extraction_status = "SKIPPED_DUPLICATE"
+                doc.extraction_log = "Redundant prospectus copy skipped after primary extraction"
+                continue
+
+            # Only fetch small RATIOS_BASIS when primary failed/missing or financials still missing; skip ANCHOR/ADDENDUM PDFs
+            if not is_primary and not (doc.doc_type == "RATIOS_BASIS" and (not primary_extracted or not has_fin_now)):
+                continue
+
+            file_exists = bool(doc.local_path and Path(doc.local_path).exists())
+            need_download = download_docs and doc.source_url and (
+                doc.extraction_status == "PENDING" or (not file_exists and is_primary and not has_fin_now)
+            )
+            if need_download:
                 try:
                     local_path, size_b, sha = self.downloader.download_document(ipo.slug, doc.doc_type, doc.source_url)
                     doc.file_size_bytes = size_b
@@ -91,6 +114,7 @@ class AnalysisPipelineRunner:
                     if local_path:
                         doc.local_path = str(local_path)
                         doc.extraction_status = "DOWNLOADED"
+                        file_exists = True
                     else:
                         doc.extraction_status = "FAILED"
                         doc.extraction_log = "URL did not resolve to a direct PDF/ZIP archive"
@@ -100,21 +124,22 @@ class AnalysisPipelineRunner:
                     logger.warning(f"Document download failed for {ipo.company_name} ({doc.doc_type}): {exc}")
 
             # Extract when newly DOWNLOADED, or re-extract RHP/DRHP if no financial statements were saved yet
-            has_fin = self.db.query(FinancialStatement).filter(FinancialStatement.ipo_id == ipo.id).count() > 0
-            should_extract = doc.local_path and (
+            should_extract = file_exists and (
                 doc.extraction_status == "DOWNLOADED"
-                or (force_ai and not has_fin and doc.doc_type in {"RHP", "DRHP", "FINAL_PROSPECTUS"})
-                or (not has_fin and doc.doc_type in {"RHP", "DRHP", "FINAL_PROSPECTUS"} and doc.extraction_status == "EXTRACTED")
+                or (force_ai and not has_fin_now and is_primary)
+                or (not has_fin_now and is_primary and doc.extraction_status == "EXTRACTED")
             )
             if should_extract:
                 try:
-                    res = self.extractor.extract_pdf(Path(doc.local_path), max_pages_scan=85)
+                    res = self.extractor.extract_pdf(Path(doc.local_path), max_pages_scan=65)
                     doc.page_count = res.get("page_count")
                     doc.extraction_method = res.get("extraction_method")
                     doc.extraction_status = "OCR_EXTRACTED" if res.get("ocr_pages_used", 0) > 0 else "EXTRACTED"
                     doc.extracted_sections_json = res.get("deterministic_facts")
                     primary_doc_label = f"{doc.doc_type} ({doc.source_name})"
                     newly_extracted = True
+                    if is_primary:
+                        primary_extracted = True
 
                     for k, v in (res.get("sections") or {}).items():
                         if v:
@@ -148,6 +173,16 @@ class AnalysisPipelineRunner:
                 except Exception as exc:
                     doc.extraction_log = f"Extraction error: {exc}"
                     logger.warning(f"PDF extraction failed for {doc.local_path}: {exc}")
+
+            if primary_extracted and is_primary and extracted_sections:
+                # Mark any remaining pending duplicates in same pass and stop double-parsing
+                for rem in docs_sorted:
+                    if rem is not doc and rem.doc_type in primary_types and rem.extraction_status == "PENDING":
+                        rem.extraction_status = "SKIPPED_DUPLICATE"
+                        rem.extraction_log = "Redundant prospectus copy skipped after primary extraction"
+                break
+
+        gc.collect()
 
         if ipo.fresh_issue_cr is not None and ipo.ofs_cr is not None and (ipo.fresh_issue_cr + ipo.ofs_cr) > 0:
             ipo.ofs_pct = round(ipo.ofs_cr / (ipo.fresh_issue_cr + ipo.ofs_cr) * 100.0, 2)

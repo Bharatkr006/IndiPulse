@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.routes.ipos import _serialize_ipo_summary
-from app.core.config import BASE_DIR, get_settings
+from app.core.config import BASE_DIR, get_settings, sanitize_api_key
 from app.core.database import get_db
 from app.core.security import get_workspace_user
 from app.models import (
@@ -171,7 +171,7 @@ def mark_notification_read(notif_id: int, db: Session = Depends(get_db)):
 @router.post("/pipeline/sync-now")
 def sync_now_full_pipeline(download_docs: bool = True):
     """Non-blocking Sync Now trigger: runs discovery, extraction, scoring & AI synthesis with live status polling."""
-    return trigger_sync_async(download_docs=download_docs, analyze_limit=12)
+    return trigger_sync_async(download_docs=download_docs, analyze_limit=40)
 
 
 @router.get("/pipeline/sync-status")
@@ -246,7 +246,7 @@ def get_pipeline_health(db: Session = Depends(get_db)):
         "database_engine": "SQLite (Local)" if cfg.is_sqlite else "PostgreSQL",
         "database_path": str(cfg.sqlite_file_path) if cfg.sqlite_file_path else "External",
         "scheduler": get_scheduler_status(),
-        "gemini_configured": bool(cfg.GEMINI_API_KEY and cfg.GEMINI_API_KEY.strip()),
+        "gemini_configured": bool(cfg.resolved_gemini_api_key),
         "last_successful_sync_at": utc_iso(last_ok.completed_at) if last_ok else None,
         "sources": health,
         "backups": list_database_backups(),
@@ -290,7 +290,7 @@ def get_system_settings(current_user: User = Depends(get_workspace_user), db: Se
     return {
         "single_user_mode": cfg.SINGLE_USER_MODE,
         "database_engine": "SQLite (Zero-Config Local)" if cfg.is_sqlite else "PostgreSQL",
-        "gemini_configured": bool(cfg.GEMINI_API_KEY and cfg.GEMINI_API_KEY.strip()),
+        "gemini_configured": bool(cfg.resolved_gemini_api_key),
         "gemini_model": cfg.GEMINI_MODEL,
         "scheduler": get_scheduler_status(),
         "backups": list_database_backups(),
@@ -314,7 +314,7 @@ def get_system_settings(current_user: User = Depends(get_workspace_user), db: Se
 @router.post("/settings/gemini-key")
 def save_and_verify_gemini_key(payload: GeminiKeyUpdate):
     """Write-only endpoint to configure GEMINI_API_KEY in backend .env without exposing it back."""
-    key = payload.api_key.strip()
+    key = sanitize_api_key(payload.api_key)
     model = (payload.model or get_settings().GEMINI_MODEL).strip()
 
     # Verify with Google Gemini API before persisting
