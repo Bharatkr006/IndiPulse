@@ -52,9 +52,10 @@ docker compose up --build
    - Set **Root Directory** to `frontend`.
    - Set Environment Variable: `NEXT_PUBLIC_API_BASE_URL=https://<your-backend-host>/api/v1`.
    - Click **Deploy** (Next.js 16 builds automatically via `npm run build`).
-2. **Backend API (Render / Railway / VPS):**
-   - Root Directory: `backend`, Start Command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
-   - Set `GEMINI_API_KEY` (and optional `CORS_ORIGINS` / `DATABASE_URL`). `*.vercel.app` origins are pre-allowed via CORS regex.
+2. **Backend API (1-Click Render Blueprint):**
+   - On [Render](https://render.com), click **New +** → **Blueprint** → select `Bharatkr006/IndiPulse`.
+   - Render auto-loads `render.yaml` — just paste your `GEMINI_API_KEY` and click **Deploy**.
+   - Copy the generated Render URL (e.g. `https://indipulse-api.onrender.com`) + `/api/v1` into Vercel's `NEXT_PUBLIC_API_BASE_URL`.
 
 ## Running Tests
 
